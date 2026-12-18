@@ -1,0 +1,102 @@
+# Builds high-impact.ics from Forex Factory's weekly export.
+# Save in your repo as: .github/workflows/calendar.yml
+name: Update economic calendar
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"   # every 6 hours
+  workflow_dispatch:          # adds a "Run workflow" button
+  push:
+    paths: [".github/workflows/calendar.yml"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      CURRENCIES: "USD,GBP,EUR"
+      IMPACTS: "High"          # e.g. "High,Medium"
+      ALERT_MINUTES: "10"
+      FEED: "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build calendar
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, urllib.request
+          from datetime import datetime, timedelta, timezone
+
+          currencies = set(os.environ["CURRENCIES"].split(","))
+          impacts = set(os.environ["IMPACTS"].split(","))
+          flags = {"USD": "🇺🇸", "GBP": "🇬🇧", "EUR": "🇪🇺"}
+
+          req = urllib.request.Request(
+              os.environ["FEED"],
+              headers={"User-Agent": "Mozilla/5.0 (compatible; personal-calendar)"})
+          with urllib.request.urlopen(req, timeout=30) as r:
+              events = json.load(r)
+          # An empty feed means a fault: stop, so the last good calendar is kept.
+          if not isinstance(events, list) or not events:
+              raise SystemExit("Feed was empty; keeping the existing calendar")
+
+          def esc(s):
+              return (s.replace("\r", "").replace("\\", "\\\\").replace(";", "\\;")
+                       .replace(",", "\\,").replace("\n", "\\n"))
+
+          def fold(line):  # iCalendar lines may be at most 75 bytes
+              out, cur = [], ""
+              for ch in line:
+                  if len((cur + ch).encode()) > 74:
+                      out.append(cur)
+                      cur = " "
+                  cur += ch
+              return out + [cur]
+
+          lines = ["BEGIN:VCALENDAR", "VERSION:2.0",
+                   "PRODID:-//personal//ff-high-impact//EN",
+                   "CALSCALE:GREGORIAN", "METHOD:PUBLISH",
+                   "X-WR-CALNAME:High-impact news",
+                   "REFRESH-INTERVAL;VALUE=DURATION:PT6H",
+                   "X-PUBLISHED-TTL:PT6H"]
+          count = 0
+          for e in sorted(events, key=lambda e: (e["date"], e["country"], e["title"])):
+              if e["country"] not in currencies or e["impact"] not in impacts:
+                  continue
+              local = datetime.fromisoformat(e["date"])
+              if local.tzinfo is None:
+                  raise SystemExit("Feed dates have no UTC offset; format changed")
+              start = local.astimezone(timezone.utc)
+              end = start + timedelta(minutes=15)
+              # Keyed on the day, so a changed time moves the event, not duplicates it
+              key = f"{e['country']}|{e['title']}|{local.date()}"
+              uid = hashlib.sha1(key.encode()).hexdigest()[:20]
+              notes = [f"{k.title()}: {e[k]}" for k in ("forecast", "previous") if e.get(k)]
+              title = f"{flags.get(e['country'], '')} {e['country']} {e['title']}".strip()
+              for line in ["BEGIN:VEVENT", f"UID:{uid}@ff-high-impact",
+                           f"DTSTAMP:{start:%Y%m%dT%H%M%SZ}",
+                           f"DTSTART:{start:%Y%m%dT%H%M%SZ}",
+                           f"DTEND:{end:%Y%m%dT%H%M%SZ}",
+                           "SUMMARY:" + esc(title),
+                           "DESCRIPTION:" + esc("\n".join(notes)),
+                           "TRANSP:TRANSPARENT",
+                           "BEGIN:VALARM", "ACTION:DISPLAY",
+                           "DESCRIPTION:" + esc(title),
+                           f"TRIGGER:-PT{os.environ['ALERT_MINUTES']}M",
+                           "END:VALARM", "END:VEVENT"]:
+                  lines += fold(line)
+              count += 1
+          lines.append("END:VCALENDAR")
+          with open("high-impact.ics", "w", encoding="utf-8", newline="") as f:
+              f.write("\r\n".join(lines) + "\r\n")
+          print(f"Wrote {count} of {len(events)} events")
+          PY
+
+      - name: Save if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add high-impact.ics
+          git diff --cached --quiet || { git commit -m "Update calendar" && git push; }
